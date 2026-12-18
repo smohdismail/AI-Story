@@ -17,6 +17,10 @@ import 'screens/community_feed_screen.dart';
 import 'screens/main_navigation_screen.dart';
 import 'screens/character_image_studio_screen.dart';
 import 'screens/splash_screen.dart';
+import 'screens/privacy_policy_screen.dart';
+import 'screens/paywall_screen.dart';
+import 'services/in_app_purchase_service.dart';
+
 
 import 'package:provider/provider.dart';
 import 'screens/auth.dart';
@@ -33,6 +37,7 @@ void main() async {
   try {
     await NotificationService().init();
     await CharacterVoiceService().init();
+    await InAppPurchaseService.instance.initialize();
   } catch (e) {
     debugPrint('Init notification/voice error: ');
   }
@@ -110,6 +115,12 @@ void main() async {
       },
     ),
     GoRoute(
+      path: '/privacy',
+      builder: (BuildContext context, GoRouterState state) {
+        return const PrivacyPolicyScreen();
+      },
+    ),
+    GoRoute(
       path: '/persona',
       builder: (BuildContext context, GoRouterState state) {
         return PersonaScreen();
@@ -169,6 +180,17 @@ void main() async {
       path: '/community',
       builder: (BuildContext context, GoRouterState state) {
         return const CommunityFeedScreen();
+      },
+    ),
+    GoRoute(
+      path: '/paywall',
+      builder: (BuildContext context, GoRouterState state) {
+        final extra = state.extra as Map<String, dynamic>?;
+        return PaywallScreen(
+          initialTab: extra?['initialTab'] as String? ?? 'vip',
+          featureSource: extra?['featureSource'] as String?,
+          onSuccess: extra?['onSuccess'] as VoidCallback?,
+        );
       },
     ),
     GoRoute(

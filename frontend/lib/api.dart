@@ -2437,6 +2437,61 @@ class ApiService {
     }
   }
 
+  // --- GOOGLE PLAY BILLING API ---
+  static Future<Map<String, dynamic>> getBillingProducts() async {
+    final headers = await _getHeaders();
+    final response = await http.get(
+      Uri.parse('$baseUrl/billing/products'),
+      headers: headers,
+    );
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body);
+    }
+    throw Exception('Failed to load billing products');
+  }
+
+  static Future<Map<String, dynamic>> verifyPlayStorePurchase({
+    required String productId,
+    required String purchaseToken,
+    String? orderId,
+    String? packageName,
+    int? purchaseTime,
+    String? signature,
+    String? rawPayload,
+  }) async {
+    final headers = await _getHeaders();
+    final response = await http.post(
+      Uri.parse('$baseUrl/billing/verify-purchase'),
+      headers: headers,
+      body: jsonEncode({
+        'product_id': productId,
+        'purchase_token': purchaseToken,
+        'order_id': orderId,
+        'package_name': packageName ?? 'ai.story',
+        'purchase_time': purchaseTime,
+        'signature': signature,
+        'raw_payload': rawPayload,
+      }),
+    );
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body);
+    }
+    final body = jsonDecode(response.body);
+    throw Exception(body['detail'] ?? 'Failed to verify purchase');
+  }
+
+  static Future<Map<String, dynamic>> restorePurchases() async {
+    final headers = await _getHeaders();
+    final response = await http.post(
+      Uri.parse('$baseUrl/billing/restore'),
+      headers: headers,
+    );
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body);
+    }
+    throw Exception('Failed to restore purchases');
+  }
+
   static Future<bool> pingHeartbeat() async {
     try {
       final response = await http.get(Uri.parse('$baseUrl/system/heartbeat')).timeout(const Duration(seconds: 5));

@@ -12,7 +12,18 @@ load_dotenv()
 # We will use OpenRouter or Together API format which is compatible with OpenAI client
 LLM_API_KEY = os.getenv("LLM_API_KEY", "your-api-key")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1")
-MODEL_NAME = os.getenv("MODEL_NAME", "openrouter/free")
+# Creative model: strictly reserved for Story Writing, 1-on-1 Chat, and Group Chat
+MODEL_NAME = os.getenv("MODEL_NAME") or "thedrummer/cydonia-24b-v4.1"
+# Utility Gen-AI model: free models used for RAG summaries, memory extraction, choices, analysis, etc.
+UTILITY_MODEL_NAME = os.getenv("UTILITY_MODEL_NAME") or "openrouter/free"
+UTILITY_FALLBACK_MODELS = [
+    m.strip()
+    for m in (
+        os.getenv("UTILITY_FALLBACK_MODELS")
+        or "google/gemma-4-26b-a4b-it:free,liquid/lfm-3-1.7b:free,mistralai/mistral-nemo"
+    ).split(",")
+    if m.strip()
+]
 
 llm_client = AsyncOpenAI(
     api_key=LLM_API_KEY,
@@ -21,20 +32,56 @@ llm_client = AsyncOpenAI(
     timeout=60.0
 )
 
-# Qdrant client for story memory
+
+def get_utility_model_chain() -> list[str]:
+    """Return deduplicated utility models; never falls back to creative MODEL_NAME."""
+    chain = []
+    for candidate in [UTILITY_MODEL_NAME, *UTILITY_FALLBACK_MODELS]:
+        if candidate and candidate != MODEL_NAME and candidate not in chain:
+            chain.append(candidate)
+    return chain or ["openrouter/free"]
+
+
+async def create_utility_completion(**kwargs):
+    """Execute non-chat/non-story LLM tasks on free/ultra-cheap utility models."""
+    kwargs.pop("model", None)
+    # Give free reasoning-capable models enough token headroom to emit final content
+    if "max_tokens" in kwargs and kwargs["max_tokens"] is not None:
+        kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), 1200)
+    last_err = None
+    for utility_model in get_utility_model_chain():
+        try:
+            response = await llm_client.chat.completions.create(
+                model=utility_model,
+                **kwargs,
+            )
+            if (
+                response.choices
+                and response.choices[0].message.content
+                and response.choices[0].message.content.strip()
+            ):
+                return response
+        except Exception as e:
+            last_err = e
+            print(f"Utility model '{utility_model}' failed: {e}")
+    if last_err:
+        raise last_err
+    raise RuntimeError("All utility models returned empty content.")
+
+
+# Qdrant client for story memory (managed primarily via memory_service)
 QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
 
 qdrant = AsyncQdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
 COLLECTION_NAME = "story_memory"
 
+
 async def init_qdrant():
     try:
         collections = await qdrant.get_collections()
         exists = any(c.name == COLLECTION_NAME for c in collections.collections)
         if not exists:
-            # Mistral embeddings are usually 1024 or 4096. We'll assume a standard 384 dim model for local text embeddings 
-            # like all-MiniLM-L6-v2 if we were running locally. But for now, we'll configure it generically.
             await qdrant.create_collection(
                 collection_name=COLLECTION_NAME,
                 vectors_config=VectorParams(size=384, distance=Distance.COSINE),
@@ -92,8 +139,7 @@ async def update_master_summary(current_summary: str, new_chapter_text: str) -> 
         messages.append({"role": "user", "content": f"Please summarize this chapter in under 550 words. Include all important plot points and character actions:\n\n{new_chapter_text}"})
         
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.5,
             max_tokens=800,
@@ -259,8 +305,7 @@ async def copilot_edit(text: str, command: str, story_context: str = "") -> str:
     ]
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.7,
             max_tokens=800,
@@ -279,8 +324,7 @@ async def generate_character_diary(character_info: str, story_summary: str, chat
     messages.append({"role": "user", "content": f"Here is the recent conversation transcript:\n\n{chat_history}\n\nPlease write your diary entry now."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.8,
             max_tokens=600,
@@ -404,8 +448,7 @@ async def generate_chapter_choices(chapter_content: str) -> list[str]:
     messages.append({"role": "user", "content": f"CHAPTER CONTENT:\n{chapter_content[-3000:]}\n\nGenerate 3 narrative choices for the next chapter."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.7,
             max_tokens=250,
@@ -440,8 +483,7 @@ async def generate_chat_suggestions(character_info: str, chat_history: str) -> l
     messages.append({"role": "user", "content": f"Character Info:\n{character_info}\n\nChat History:\n{chat_history}\n\nGenerate 3 suggestions for the USER's next message."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.7,
             max_tokens=150,
@@ -468,8 +510,7 @@ async def generate_character_thought(character_info: str, story_summary: str, ch
     messages.append({"role": "user", "content": f"Here is the recent chat history:\n\n{chat_history}\n\nGenerate your internal thoughts."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.7,
             max_tokens=300,
@@ -488,8 +529,7 @@ async def generate_chapter_choices(chapter_content: str, story_context: str = ""
     messages.append({"role": "user", "content": f"STORY CONTEXT:\n{story_context}\n\nCHAPTER CONTENT:\n{chapter_content[-1500:] if len(chapter_content) > 1500 else chapter_content}\n\nGenerate 3 dramatic choice options for the reader to choose what happens next."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.7,
             max_tokens=300,
@@ -523,8 +563,7 @@ async def extract_world_lore(chapter_text: str) -> list[dict]:
     messages.append({"role": "user", "content": f"CHAPTER TEXT:\n{chapter_text[-3000:] if len(chapter_text) > 3000 else chapter_text}\n\nExtract world lore entities."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.5,
             max_tokens=600,
@@ -550,8 +589,7 @@ async def analyze_story_consistency(story_summary: str, chapters_text: str) -> d
     messages.append({"role": "user", "content": f"STORY SUMMARY:\n{story_summary}\n\nCHAPTERS TRANSCRIPT:\n{chapters_text[-4000:] if len(chapters_text) > 4000 else chapters_text}\n\nPerform plot & consistency analysis."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.6,
             max_tokens=800,
@@ -587,8 +625,7 @@ async def analyze_character_relationships(characters_info: str, story_summary: s
     messages.append({"role": "user", "content": f"CHARACTERS:\n{characters_info}\n\nSTORY SUMMARY:\n{story_summary}\n\nRECENT CHAPTERS:\n{chapters_text[-3000:] if len(chapters_text) > 3000 else chapters_text}\n\nAnalyze character relationships."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.6,
             max_tokens=800,
@@ -627,8 +664,7 @@ async def generate_milestone_content(character_info: str, story_summary: str, le
     messages.append({"role": "user", "content": f"Generate your level {level} intimacy milestone content."})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.8,
             max_tokens=1000,
@@ -656,8 +692,7 @@ async def generate_dramatic_twist(story_context: str, twist_type: str) -> str:
     messages.append({"role": "user", "content": "Inject the dramatic plot twist now!"})
     
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.85,
             max_tokens=800,
@@ -698,8 +733,7 @@ async def rewrite_paragraph(text: str, action: str, custom_instruction: str = No
     ]
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.8,
             max_tokens=1000,
@@ -728,8 +762,7 @@ async def generate_character_social_posts(character_name: str, personality: str,
         }
     ]
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             response_format={"type": "json_object"},
             temperature=0.85,
@@ -814,8 +847,7 @@ async def generate_manga_comic_panels(chapter_title: str, chapter_content: str) 
         ]
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.7,
             max_tokens=1000,
@@ -868,8 +900,7 @@ async def generate_pillow_talk_epilogue(chapter_title: str, chapter_content: str
         }
     ]
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.8,
             max_tokens=800,
@@ -902,8 +933,7 @@ async def generate_dialogue_whisper_branch(chapter_title: str, chapter_content: 
         }
     ]
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.8,
             max_tokens=600,
@@ -954,8 +984,7 @@ async def analyze_character_chemistry(characters_data: list, chapter_content: st
         }
     ]
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.6,
             max_tokens=500,
@@ -1021,8 +1050,7 @@ Return a valid JSON object matching this exact schema:
 Return ONLY the raw JSON object. No other text."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.7,
             max_tokens=1500,
@@ -1097,8 +1125,7 @@ INSTRUCTIONS FOR THE AFTER-HOURS CUT:
 4. Output ONLY the rewritten chapter text. No intros or meta-notes."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=2200,
@@ -1129,8 +1156,7 @@ INSTRUCTIONS:
 - Output ONLY the novel narrative prose."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=600,
@@ -1162,8 +1188,7 @@ Return a JSON array of keepsakes:
 Return ONLY raw JSON array."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.7,
             max_tokens=1000,
@@ -1220,8 +1245,7 @@ Return a valid JSON object:
 Return ONLY JSON."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=500,
@@ -1298,8 +1322,7 @@ Return JSON:
 Return ONLY JSON."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=600,
@@ -1355,8 +1378,7 @@ INSTRUCTIONS:
 Return ONLY a valid JSON array."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=1500,
@@ -1414,8 +1436,7 @@ INSTRUCTIONS:
 Return ONLY valid JSON."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=1500,
@@ -1465,8 +1486,7 @@ INSTRUCTIONS:
 Return strictly a JSON array of polaroid objects."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=1400,
@@ -1525,8 +1545,7 @@ Return strictly a JSON array:
 ]"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.7,
             max_tokens=1200,
@@ -1589,8 +1608,7 @@ Return strictly a JSON object:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=1800,
@@ -1649,8 +1667,7 @@ Return strictly a JSON object:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=900,
@@ -1713,8 +1730,7 @@ Return strictly a JSON object:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=1200,
@@ -1793,8 +1809,7 @@ Return strictly a JSON object:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.75,
             max_tokens=1500,
@@ -1865,8 +1880,7 @@ Return strictly a JSON array:
 ]"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=1400,
@@ -1950,8 +1964,7 @@ Return strictly a JSON object:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.7,
             max_tokens=900,
@@ -2019,8 +2032,7 @@ Return strictly a JSON object:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=1400,
@@ -2080,8 +2092,7 @@ Return strictly a JSON object:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=1100,
@@ -2135,8 +2146,7 @@ Return strictly a JSON array:
 ]"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=1500,
@@ -2215,8 +2225,7 @@ Return ONLY valid raw JSON with this exact structure (no markdown fences, no exp
     ]
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.75,
             max_tokens=600,
@@ -2277,8 +2286,7 @@ Return ONLY valid JSON with this exact structure (no markdown fences, no other t
     ]
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.8,
             max_tokens=1000,
@@ -2333,8 +2341,7 @@ Return ONLY valid JSON (no markdown fences):
     ]
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.85,
             max_tokens=600,
@@ -2404,8 +2411,7 @@ Return ONLY valid JSON (no markdown fences):
     ]
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.8,
             max_tokens=800,
@@ -2471,8 +2477,7 @@ Return ONLY valid JSON (no markdown fences):
     ]
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=messages,
             temperature=0.75,
             max_tokens=600,
@@ -2508,8 +2513,7 @@ Return valid JSON with:
   \"emotional_milestone\": \"Brief note on relationship or emotional tension shift between characters.\"
 }}"""
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=400,
@@ -2532,8 +2536,33 @@ Return valid JSON with:
             "emotional_milestone": "Plot progression"
         }
 
+_MEMORY_SIGNAL_KEYWORDS = {
+    "secret", "confess", "confession", "promise", "promised", "vow", "swear",
+    "truth", "lie", "lied", "lying", "identity", "real name", "religion",
+    "faith", "hindu", "muslim", "christian", "married", "divorce", "pregnant",
+    "love", "hate", "betray", "betrayed", "kill", "killed", "kiss", "kissed",
+    "meet", "tonight", "tomorrow", "address", "plan", "leaving", "stay",
+    "forgive", "sorry", "trust", "remember", "never tell", "between us",
+}
+
+
+def _should_extract_dialogue_memory(dialogue_snippet: str) -> bool:
+    """Lightweight pre-filter to skip LLM calls on trivial small talk."""
+    cleaned = re.sub(r"\[INTIMACY:[^\]]*\]", "", dialogue_snippet or "", flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    if any(kw in lower for kw in _MEMORY_SIGNAL_KEYWORDS):
+        return True
+    # Only invoke utility LLM when dialogue has enough substance beyond greetings
+    words = re.findall(r"[a-zA-Z]{2,}", lower)
+    return len(words) >= 18
+
+
 async def extract_dialogue_memory(character_name: str, dialogue_snippet: str) -> dict:
     """Extracts any significant confessions, promises, secrets, or relationship shifts from chat."""
+    if not _should_extract_dialogue_memory(dialogue_snippet):
+        return {"event_summary": None, "emotional_impact": None, "is_permanent_disclosure": False}
     prompt = f"""Analyze this recent dialogue between the user and {character_name}. Extract any key confession, secret, emotional promise, identity reveal (e.g. real religion, real name, real background, lies admitted), or major agreement that must become permanent story canon. If it is only trivial chit-chat or casual pleasantries, return null for \"event_summary\".
 
 DIALOGUE:
@@ -2546,8 +2575,7 @@ Return JSON with:
   \"is_permanent_disclosure\": true/false
 }}"""
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=250,
@@ -2594,8 +2622,7 @@ Return valid JSON with:
   "distraction_prompt_suggestion": "Short suggested text the user can send to interrupt them (e.g. 'Can\'t sleep either?', 'Thinking about me?', 'Working too late again.')"
 }} """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.75,
             max_tokens=450,
@@ -2660,8 +2687,7 @@ RULES:
   "memory_summary": "1-sentence summary of this spontaneous interruption"
 }} """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=400,
@@ -2733,8 +2759,7 @@ Format strictly as JSON:
 Provide 4 to 7 dialogue turns."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=800,
@@ -2838,8 +2863,7 @@ Format strictly as JSON:
 """
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.75,
             max_tokens=900,
@@ -2917,8 +2941,7 @@ parchment_style choices: 'vintage_cream', 'midnight_vellum', 'rose_petal', 'star
 wax_seal_color choices: 'crimson', 'gold', 'emerald', 'obsidian', 'royal_purple', 'rose_gold'
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=900,
@@ -2961,8 +2984,7 @@ TASK:
 Write {character_name}'s immediate emotional reaction and personal response upon breaking your wax seal and reading your words. Describe her physical reaction (blushing, pressing the letter to her heart, tears in her eyes) followed by her emotional reply to you. Keep it intensely intimate, realistic, and tender (2-3 paragraphs).
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.75,
             max_tokens=600,
@@ -3002,8 +3024,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=900,
@@ -3091,8 +3112,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.75,
             max_tokens=1100,
@@ -3179,8 +3199,7 @@ TASK:
 Write the dramatic resolution scene (2-3 paragraphs). Describe how both heroines react to the user's action, how the tension shifts into softened hearts, shared blushes, or mutual acceptance, and the final emotional beat between all three of you.
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.75,
             max_tokens=600,
@@ -3229,8 +3248,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=800,
@@ -3285,8 +3303,7 @@ Return STRICTLY a JSON object with:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=400,
@@ -3325,8 +3342,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=350,
@@ -3367,8 +3383,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=450,
@@ -3415,8 +3430,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=500,
@@ -3462,8 +3476,7 @@ Format STRICTLY as JSON with 4 distinct candid poses:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=600,
@@ -3529,8 +3542,7 @@ Format STRICTLY as JSON with 3 interactive hotspots (coordinates in percent 10-8
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.8,
             max_tokens=600,
@@ -3653,8 +3665,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=1000,
@@ -3738,8 +3749,7 @@ Format STRICTLY as JSON:
 }}
 """
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.4,
             max_tokens=600,
@@ -3827,8 +3837,7 @@ Format strictly as JSON:
 Generate between 4 and 6 total dialogue turns."""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=800,
@@ -3907,8 +3916,7 @@ Format strictly as JSON:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=700,
@@ -4005,8 +4013,7 @@ Format strictly as JSON:
 }}"""
 
     try:
-        response = await llm_client.chat.completions.create(
-            model=MODEL_NAME,
+        response = await create_utility_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
             max_tokens=250,

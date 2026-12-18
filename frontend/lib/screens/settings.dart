@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:go_router/go_router.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../theme_provider.dart';
 import '../api.dart';
 
@@ -89,6 +90,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          const Text(
+            'VIP Membership & Billing',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: BorderSide(color: const Color(0xFFEAB308).withOpacity(0.6), width: 1.2),
+            ),
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              leading: Container(
+                padding: const EdgeInsets.all(10),
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: LinearGradient(
+                    colors: [Color(0xFFEAB308), Color(0xFFF43F5E)],
+                  ),
+                ),
+                child: const Icon(Icons.workspace_premium_rounded, color: Colors.white, size: 24),
+              ),
+              title: const Text(
+                'Google Play VIP & Token Store',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+              subtitle: const Text(
+                'Unlimited 24/7 chats, studio voice, secret diaries & export tokens',
+                style: TextStyle(fontSize: 12),
+              ),
+              trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
+              onTap: () => context.push('/paywall'),
+            ),
+          ),
+          const SizedBox(height: 24),
           const Text(
             'Backend Server Connection',
             style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
@@ -244,6 +280,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
               minimumSize: const Size(double.infinity, 50),
             ),
           ),
+          const SizedBox(height: 32),
+          const Text(
+            'Privacy & Legal',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.shield_outlined, color: Color(0xFFC084FC)),
+                  title: const Text('Privacy Policy'),
+                  subtitle: const Text('Data protection, AI ethics, GDPR & CCPA rights'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.push('/privacy'),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.open_in_browser_rounded, color: Colors.blueAccent),
+                  title: const Text('Official Web Privacy Page'),
+                  subtitle: const Text('View online policy hosted on server'),
+                  trailing: const Icon(Icons.launch, size: 18),
+                  onTap: () => launchUrl(Uri.parse(''' + ApiService.baseUrl + '/privacy'''), mode: LaunchMode.externalApplication),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.delete_forever_outlined, color: Color(0xFFFF2D55)),
+                  title: const Text('Request Account & Data Deletion'),
+                  subtitle: const Text('Permanently purge all data from production servers'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.push('/privacy'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
         ],
       ),
     );

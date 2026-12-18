@@ -142,6 +142,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ),
           IconButton(
+            icon: const Icon(Icons.workspace_premium_rounded, color: Colors.amberAccent),
+            tooltip: 'VIP Membership & Token Store',
+            onPressed: () => context.push('/paywall'),
+          ),
+          IconButton(
             icon: Icon(isFolderView ? Icons.grid_view : Icons.folder_copy, color: Colors.amberAccent),
             tooltip: isFolderView ? 'Switch to All Stories Grid' : 'Switch to Genre Folders View',
             onPressed: () {
@@ -250,6 +255,54 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  Widget _buildCoverImage(dynamic coverData, {double? width, double? height, BoxFit fit = BoxFit.cover}) {
+    if (coverData == null || coverData.toString().isEmpty) {
+      return Container(
+        width: width,
+        height: height,
+        color: Colors.deepPurple.shade800,
+        child: const Icon(Icons.book, size: 40, color: Colors.white54),
+      );
+    }
+    final str = coverData.toString();
+    if (str.startsWith('http://') || str.startsWith('https://')) {
+      return Image.network(
+        str,
+        width: width,
+        height: height,
+        fit: fit,
+        errorBuilder: (_, __, ___) => Container(
+          width: width,
+          height: height,
+          color: Colors.deepPurple.shade800,
+          child: const Icon(Icons.book, size: 40, color: Colors.white54),
+        ),
+      );
+    }
+    try {
+      final clean = str.contains(',') ? str.split(',').last : str;
+      return Image.memory(
+        base64Decode(clean),
+        width: width,
+        height: height,
+        fit: fit,
+        errorBuilder: (_, __, ___) => Container(
+          width: width,
+          height: height,
+          color: Colors.deepPurple.shade800,
+          child: const Icon(Icons.book, size: 40, color: Colors.white54),
+        ),
+      );
+    } catch (_) {
+      return Container(
+        width: width,
+        height: height,
+        color: Colors.deepPurple.shade800,
+        child: const Icon(Icons.book, size: 40, color: Colors.white54),
+      );
+    }
+  }
+
   Widget _buildContinueReadingCard(Map<String, dynamic> story) {
     final title = story['title'] ?? 'Untitled Novel';
     final genre = story['genre'] ?? 'Romance';
@@ -297,19 +350,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     width: 58,
                     height: 80,
                     color: Colors.black38,
-                    child: coverBase64 != null
-                        ? Image.memory(
-                            base64Decode(coverBase64),
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => const Icon(Icons.book, color: Colors.amber),
-                          )
-                        : (coverUrl != null && coverUrl.isNotEmpty)
-                            ? Image.network(
-                                coverUrl,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => const Icon(Icons.book, color: Colors.amber),
-                              )
-                            : const Icon(Icons.book, color: Colors.amber, size: 30),
+                    child: _buildCoverImage(coverBase64 ?? coverUrl, width: 58, height: 80),
                   ),
                 ),
                 const SizedBox(width: 14),
@@ -474,15 +515,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   child: Stack(
                     children: [
                       Positioned.fill(
-                        child: story['cover_base64'] != null
-                          ? Image.memory(
-                              base64Decode(story['cover_base64']),
-                              fit: BoxFit.cover,
-                            )
-                          : Container(
-                              color: Colors.deepPurple.shade800,
-                              child: const Icon(Icons.book, size: 64, color: Colors.white54),
-                            ),
+                        child: _buildCoverImage(story['cover_base64'] ?? story['cover_image_url']),
                       ),
                       Positioned(
                         top: 8,

@@ -1298,8 +1298,13 @@ class _MidnightPhoneCallDialogState extends State<_MidnightPhoneCallDialog> with
     final avatar = widget.char['avatar_base64'];
     final name = widget.char['name'] ?? 'Character';
     if (avatar != null && avatar.toString().isNotEmpty) {
+      final str = avatar.toString();
+      if (str.startsWith('http://') || str.startsWith('https://')) {
+        return CircleAvatar(radius: 46, backgroundImage: NetworkImage(str));
+      }
       try {
-        final bytes = base64Decode(avatar);
+        final clean = str.contains(',') ? str.split(',').last : str;
+        final bytes = base64Decode(clean);
         return CircleAvatar(radius: 46, backgroundImage: MemoryImage(bytes));
       } catch (_) {}
     }

@@ -1,3 +1,4 @@
+import '../screens/paywall_screen.dart';
 import 'package:flutter/material.dart';
 import '../api.dart';
 
@@ -16,14 +17,10 @@ class VipSubscriptionSheet extends StatefulWidget {
     Map<String, dynamic>? currentQuota,
     VoidCallback? onUpgraded,
   }) {
-    return showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => VipSubscriptionSheet(
-        currentQuota: currentQuota,
-        onUpgraded: onUpgraded,
-      ),
+    return PaywallScreen.showModal(
+      context,
+      initialTab: 'vip',
+      onSuccess: onUpgraded,
     );
   }
 

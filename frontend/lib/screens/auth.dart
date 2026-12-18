@@ -367,6 +367,14 @@ class _AuthScreenState extends State<AuthScreen> {
                   label: const Text('Sign in with Google'),
                   style: OutlinedButton.styleFrom(padding: const EdgeInsets.all(16)),
                 ),
+                const SizedBox(height: 16),
+                TextButton(
+                  onPressed: () => context.push('/privacy'),
+                  child: const Text(
+                    'By continuing, you agree to our Privacy Policy',
+                    style: TextStyle(color: Colors.white60, fontSize: 12, decoration: TextDecoration.underline),
+                  ),
+                ),
               ],
             ),
           ),

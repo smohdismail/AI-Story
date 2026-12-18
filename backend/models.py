@@ -525,3 +525,18 @@ class CharacterDiary(Base):
     doodle_type = Column(String, default="heart")
     secret_level = Column(String, default="crush")
     created_at = Column(DateTime, default=datetime.utcnow)
+
+class PurchaseRecord(Base):
+    __tablename__ = "purchase_records"
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    product_id = Column(String, nullable=False, index=True)
+    order_id = Column(String, nullable=True, index=True)
+    purchase_token = Column(Text, nullable=True, index=True)
+    package_name = Column(String, default="ai.story", nullable=True)
+    store = Column(String, default="google_play", nullable=True)
+    purchase_type = Column(String, default="subscription", nullable=True)
+    status = Column(String, default="completed", nullable=True)
+    amount = Column(String, nullable=True)
+    currency = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

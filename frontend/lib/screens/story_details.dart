@@ -1264,6 +1264,129 @@ class _StoryDetailsScreenState extends State<StoryDetailsScreen> {
     return count;
   }
 
+  Widget _buildStoryCoverWidget(dynamic coverData) {
+    if (coverData == null || coverData.toString().isEmpty) return const SizedBox.shrink();
+    final str = coverData.toString();
+    if (str.startsWith('http://') || str.startsWith('https://')) {
+      return Image.network(
+        str,
+        height: 200,
+        width: double.infinity,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      );
+    }
+    try {
+      final clean = str.contains(',') ? str.split(',').last : str;
+      return Image.memory(
+        base64Decode(clean),
+        height: 200,
+        width: double.infinity,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      );
+    } catch (_) {
+      return const SizedBox.shrink();
+    }
+  }
+
+  Future<void> _showCoverOptionsSheet() async {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'Story Cover Options',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 16),
+                ListTile(
+                  leading: const Icon(Icons.photo_library, color: Colors.cyanAccent),
+                  title: const Text('Upload from Gallery'),
+                  subtitle: const Text('Select a custom photo from your device'),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    try {
+                      final picker = ImagePicker();
+                      final picked = await picker.pickImage(
+                        source: ImageSource.gallery,
+                        maxWidth: 720,
+                        maxHeight: 1080,
+                        imageQuality: 82,
+                      );
+                      if (picked != null) {
+                        final bytes = await picked.readAsBytes();
+                        final b64 = base64Encode(bytes);
+                        await ApiService.updateStory(widget.storyId, {'cover_base64': b64});
+                        _loadData();
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Story cover updated successfully!')),
+                          );
+                        }
+                      }
+                    } catch (e) {
+                      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e')));
+                    }
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.auto_awesome, color: Colors.purpleAccent),
+                  title: const Text('Generate with AI'),
+                  subtitle: const Text('Create an AI cover based on story plot'),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    final confirm = await _confirmCreditUsage(context, 'generate a book cover');
+                    if (!confirm) return;
+
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Generating AI cover... please wait.')),
+                      );
+                    }
+                    try {
+                      String prompt = "Book cover for a story titled '${story!['title']}'. Genre: ${story!['genre']}. Subgenre: ${story!['subgenre']}. Tone: ${story!['tone']}. ${story!['synopsis']}";
+                      final res = await ApiService.generateImage(prompt);
+                      if (res['base64_image'] != null) {
+                        await ApiService.updateStory(widget.storyId, {'cover_base64': res['base64_image']});
+                        _loadData();
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('AI Cover generated and saved!')),
+                          );
+                        }
+                      }
+                    } catch (e) {
+                      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('AI Error: $e')));
+                    }
+                  },
+                ),
+                if (story != null && (story!['cover_base64'] != null || story!['cover_image_url'] != null))
+                  ListTile(
+                    leading: const Icon(Icons.delete_outline, color: Colors.redAccent),
+                    title: const Text('Remove Cover', style: TextStyle(color: Colors.redAccent)),
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      await ApiService.updateStory(widget.storyId, {'cover_base64': null});
+                      _loadData();
+                    },
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildChaptersTab() {
     if (isLoading) return const Center(child: CircularProgressIndicator());
     
@@ -1277,42 +1400,38 @@ class _StoryDetailsScreenState extends State<StoryDetailsScreen> {
           padding: const EdgeInsets.all(16.0),
           child: Column(
             children: [
-              if (story != null && story!['cover_base64'] != null)
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: Image.memory(
-                    base64Decode(story!['cover_base64']),
-                    height: 200,
-                    width: double.infinity,
-                    fit: BoxFit.cover,
-                  ),
+              if (story != null && (story!['cover_base64'] != null || story!['cover_image_url'] != null))
+                Stack(
+                  alignment: Alignment.bottomRight,
+                  children: [
+                    GestureDetector(
+                      onTap: _showCoverOptionsSheet,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: _buildStoryCoverWidget(story!['cover_base64'] ?? story!['cover_image_url']),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.all(8.0),
+                      child: FloatingActionButton.small(
+                        heroTag: 'changeCoverFab',
+                        onPressed: _showCoverOptionsSheet,
+                        backgroundColor: Colors.black87,
+                        child: const Icon(Icons.edit, color: Colors.cyanAccent, size: 18),
+                      ),
+                    ),
+                  ],
                 )
               else if (story != null)
-                StatefulBuilder(
-                  builder: (context, setStateCover) {
-                    return OutlinedButton.icon(
-                      onPressed: isGeneratingCover ? null : () async {
-                        final confirm = await _confirmCreditUsage(context, 'generate a book cover');
-                        if (!confirm) return;
-
-                        setStateCover(() => isGeneratingCover = true);
-                        try {
-                          String prompt = "Book cover for a story titled '${story!['title']}'. Genre: ${story!['genre']}. Subgenre: ${story!['subgenre']}. Tone: ${story!['tone']}. ${story!['synopsis']}";
-                          final res = await ApiService.generateImage(prompt);
-                          if (res['base64_image'] != null) {
-                            await ApiService.updateStory(widget.storyId, {'cover_base64': res['base64_image']});
-                            _loadData();
-                          }
-                        } catch (e) {
-                          if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('AI Error: $e')));
-                        } finally {
-                          if (mounted) setStateCover(() => isGeneratingCover = false);
-                        }
-                      },
-                      icon: isGeneratingCover ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.auto_awesome, color: Colors.purple),
-                      label: const Text('Generate AI Cover'),
-                    );
-                  }
+                OutlinedButton.icon(
+                  onPressed: _showCoverOptionsSheet,
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                    side: const BorderSide(color: Colors.cyanAccent),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  icon: const Icon(Icons.add_photo_alternate, color: Colors.cyanAccent),
+                  label: const Text('Add Story Cover (Upload / AI)', style: TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold)),
                 ),
               const SizedBox(height: 16),
               Row(

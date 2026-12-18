@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'dart:convert';
+import 'dart:io';
+import 'package:image_picker/image_picker.dart';
 import '../api.dart';
 
 class CreatorScreen extends StatefulWidget {
@@ -12,6 +15,29 @@ class CreatorScreen extends StatefulWidget {
 class _CreatorScreenState extends State<CreatorScreen> {
   final _titleController = TextEditingController();
   final _synopsisController = TextEditingController();
+  String? _coverBase64;
+  File? _coverFile;
+
+  Future<void> _pickCoverImage() async {
+    try {
+      final picker = ImagePicker();
+      final picked = await picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 720,
+        maxHeight: 1080,
+        imageQuality: 82,
+      );
+      if (picked != null) {
+        final bytes = await picked.readAsBytes();
+        setState(() {
+          _coverFile = File(picked.path);
+          _coverBase64 = base64Encode(bytes);
+        });
+      }
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Failed to pick cover: $e')));
+    }
+  }
   
   // User Persona fields for this story
   final _personaNameController = TextEditingController();
@@ -87,6 +113,7 @@ class _CreatorScreenState extends State<CreatorScreen> {
         'jealousy_trigger': _jealousyTrigger,
         'is_published': _isPublic,
       };
+      if (_coverBase64 != null) { storyData['cover_base64'] = _coverBase64; }
       
       if (_personaNameController.text.trim().isNotEmpty) {
         storyData['user_persona_name'] = _personaNameController.text.trim();
@@ -128,6 +155,55 @@ class _CreatorScreenState extends State<CreatorScreen> {
             padding: const EdgeInsets.all(24.0),
             child: ListView(
               children: [
+                                // Story Cover Picker Card
+                Center(
+                  child: GestureDetector(
+                    onTap: _pickCoverImage,
+                    child: Container(
+                      width: 140,
+                      height: 200,
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade900,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.5), width: 1.5),
+                        image: _coverFile != null
+                            ? DecorationImage(image: FileImage(_coverFile!), fit: BoxFit.cover)
+                            : null,
+                      ),
+                      child: _coverFile == null
+                          ? Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.add_photo_alternate_outlined, size: 40, color: Colors.cyanAccent.shade100),
+                                const SizedBox(height: 8),
+                                const Text('Add Cover', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.white70)),
+                                const SizedBox(height: 2),
+                                Text('(Optional)', style: TextStyle(fontSize: 10, color: Colors.grey.shade400)),
+                              ],
+                            )
+                          : Stack(
+                              children: [
+                                Positioned(
+                                  top: 6,
+                                  right: 6,
+                                  child: InkWell(
+                                    onTap: () => setState(() {
+                                      _coverFile = null;
+                                      _coverBase64 = null;
+                                    }),
+                                    child: Container(
+                                      padding: const EdgeInsets.all(4),
+                                      decoration: const BoxDecoration(color: Colors.black87, shape: BoxShape.circle),
+                                      child: const Icon(Icons.close, size: 16, color: Colors.white),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
                 TextField(
                   controller: _titleController,
                   decoration: const InputDecoration(labelText: 'Story Title', border: OutlineInputBorder()),

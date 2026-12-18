@@ -1,3 +1,4 @@
+import '../screens/paywall_screen.dart';
 import 'package:flutter/material.dart';
 import '../api.dart';
 import 'vip_subscription_sheet.dart';
@@ -11,11 +12,10 @@ class CreditStoreSheet extends StatefulWidget {
   });
 
   static Future<void> show(BuildContext context, {VoidCallback? onCreditsUpdated}) {
-    return showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => CreditStoreSheet(onCreditsUpdated: onCreditsUpdated),
+    return PaywallScreen.showModal(
+      context,
+      initialTab: 'credits',
+      onSuccess: onCreditsUpdated,
     );
   }
 

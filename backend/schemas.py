@@ -111,6 +111,35 @@ class BuyCreditsResponse(BaseModel):
     credits_added: int
     total_credits: int
 
+class PlayStorePurchaseVerifyRequest(BaseModel):
+    product_id: str
+    purchase_token: str
+    order_id: Optional[str] = None
+    package_name: Optional[str] = "ai.story"
+    purchase_time: Optional[int] = None
+    signature: Optional[str] = None
+    raw_payload: Optional[str] = None
+
+class PlayStorePurchaseVerifyResponse(BaseModel):
+    status: str
+    message: str
+    product_id: str
+    purchase_type: str # "subscription" or "credits"
+    subscription_tier: Optional[str] = None
+    is_subscription_active: bool = False
+    expires_at: Optional[str] = None
+    credits: int = 0
+    order_id: Optional[str] = None
+
+class PlayStoreRestoreResponse(BaseModel):
+    status: str
+    message: str
+    subscription_tier: str
+    is_vip: bool
+    is_subscription_active: bool
+    expires_at: Optional[str] = None
+    credits: int = 0
+
 class ExportCheckResponse(BaseModel):
     can_export: bool
     is_free_trial: bool

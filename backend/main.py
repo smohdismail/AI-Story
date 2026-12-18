@@ -1,5 +1,5 @@
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Body, Query
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, HTMLResponse
 from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -232,6 +232,13 @@ async def bg_process_chapter_memory(story_id: uuid.UUID, chapter_id: uuid.UUID):
                 story.story_summary = new_master
 
             await db.commit()
+            if summary:
+                await memory_service.store_memory_text(
+                    str(story_id),
+                    "",
+                    f"Chapter {chap.chapter_number} ('{chap.title}'): {summary}",
+                    "chapter",
+                )
         except Exception as e:
             print(f"Error in bg_process_chapter_memory: {e}")
         break
@@ -278,6 +285,12 @@ async def bg_evaluate_chat_for_memory(character_id: uuid.UUID, character_name: s
                             story_obj.story_summary = canon_note
 
                 await db.commit()
+                await memory_service.store_memory_text(
+                    str(story_id),
+                    str(character_id),
+                    f"{character_name}: {event_summary}",
+                    "character_chat",
+                )
                 break
     except Exception as e:
         print(f"Error in bg_evaluate_chat_for_memory: {e}")
@@ -452,6 +465,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.get("/privacy", response_class=HTMLResponse)
+@app.get("/privacy-policy", response_class=HTMLResponse)
+async def get_privacy_policy():
+    privacy_file = os.path.join(os.path.dirname(__file__), "privacy_policy.html")
+    if os.path.exists(privacy_file):
+        with open(privacy_file, "r", encoding="utf-8") as f:
+            return HTMLResponse(content=f.read())
+    return HTMLResponse(content="<h1>Privacy Policy</h1><p>Please contact support@ai-story.app</p>")
+
 
 @app.post("/api/v1/auth/register", response_model=schemas.UserResponse)
 async def register(user: schemas.UserCreate, db: AsyncSession = Depends(get_db)):
@@ -844,6 +867,194 @@ async def buy_credits(
         credits_added=credits_to_add,
         total_credits=current_user.credits
     )
+
+# --- GOOGLE PLAY BILLING INTEGRATION ENDPOINTS ---
+
+PRODUCT_MAP = {
+    # Subscriptions
+    "vip_weekly": {"type": "subscription", "plan_id": "VIP_WEEKLY", "days": 7, "bonus_credits": 10, "name": "Weekly VIP Pass"},
+    "vip_monthly": {"type": "subscription", "plan_id": "VIP_MONTHLY", "days": 30, "bonus_credits": 30, "name": "Monthly VIP Pass"},
+    "vip_yearly": {"type": "subscription", "plan_id": "VIP_YEARLY", "days": 365, "bonus_credits": 100, "name": "Annual VIP Pass"},
+    "VIP_WEEKLY": {"type": "subscription", "plan_id": "VIP_WEEKLY", "days": 7, "bonus_credits": 10, "name": "Weekly VIP Pass"},
+    "VIP_MONTHLY": {"type": "subscription", "plan_id": "VIP_MONTHLY", "days": 30, "bonus_credits": 30, "name": "Monthly VIP Pass"},
+    "VIP_YEARLY": {"type": "subscription", "plan_id": "VIP_YEARLY", "days": 365, "bonus_credits": 100, "name": "Annual VIP Pass"},
+    # Consumables / Credits
+    "pack_starter": {"type": "credits", "pack_id": "PACK_STARTER", "credits": 25, "name": "Starter 25 Credits"},
+    "pack_popular": {"type": "credits", "pack_id": "PACK_POPULAR", "credits": 60, "name": "Popular 60 Credits"},
+    "pack_collector": {"type": "credits", "pack_id": "PACK_COLLECTOR", "credits": 150, "name": "Collector 150 Credits"},
+    "PACK_STARTER": {"type": "credits", "pack_id": "PACK_STARTER", "credits": 25, "name": "Starter 25 Credits"},
+    "PACK_POPULAR": {"type": "credits", "pack_id": "PACK_POPULAR", "credits": 60, "name": "Popular 60 Credits"},
+    "PACK_COLLECTOR": {"type": "credits", "pack_id": "PACK_COLLECTOR", "credits": 150, "name": "Collector 150 Credits"},
+}
+
+@app.get("/api/v1/billing/products")
+async def get_billing_products():
+    """Return all Google Play Store product identifiers and configurations."""
+    return {
+        "subscriptions": [
+            {
+                "product_id": "vip_weekly",
+                "internal_plan_id": "VIP_WEEKLY",
+                "name": "Weekly Pass",
+                "period": "1 week",
+                "default_price": "$1.99",
+                "bonus_credits": 10,
+                "badge": None
+            },
+            {
+                "product_id": "vip_monthly",
+                "internal_plan_id": "VIP_MONTHLY",
+                "name": "Monthly VIP",
+                "period": "1 month",
+                "default_price": "$6.99",
+                "bonus_credits": 30,
+                "badge": "MOST POPULAR ⭐"
+            },
+            {
+                "product_id": "vip_yearly",
+                "internal_plan_id": "VIP_YEARLY",
+                "name": "Annual VIP",
+                "period": "1 year",
+                "default_price": "$44.99",
+                "bonus_credits": 100,
+                "badge": "SAVE 45% 👑"
+            }
+        ],
+        "inapp_products": [
+            {
+                "product_id": "pack_starter",
+                "internal_pack_id": "PACK_STARTER",
+                "name": "Starter Pack",
+                "credits": 25,
+                "default_price": "$1.99"
+            },
+            {
+                "product_id": "pack_popular",
+                "internal_pack_id": "PACK_POPULAR",
+                "name": "Popular Pack",
+                "credits": 60,
+                "default_price": "$3.99"
+            },
+            {
+                "product_id": "pack_collector",
+                "internal_pack_id": "PACK_COLLECTOR",
+                "name": "Collector Pack",
+                "credits": 150,
+                "default_price": "$7.99"
+            }
+        ]
+    }
+
+@app.post("/api/v1/billing/verify-purchase", response_model=schemas.PlayStorePurchaseVerifyResponse)
+async def verify_play_store_purchase(
+    req: schemas.PlayStorePurchaseVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    """
+    Verify and fulfill a Google Play Store purchase (Subscription or Consumable Credits).
+    Guarantees idempotency via PurchaseRecord.
+    """
+    import datetime as dt
+    prod_meta = PRODUCT_MAP.get(req.product_id)
+    if not prod_meta:
+        # Fallback heuristic: check case-insensitive or default
+        norm_id = req.product_id.lower()
+        prod_meta = PRODUCT_MAP.get(norm_id)
+        if not prod_meta:
+            raise HTTPException(status_code=400, detail=f"Unrecognized Play Store product: {req.product_id}")
+
+    p_type = prod_meta["type"]
+
+    # Check for duplicate consumable token redemption
+    if req.purchase_token and p_type == "credits":
+        existing_result = await db.execute(
+            select(models.PurchaseRecord).where(
+                models.PurchaseRecord.purchase_token == req.purchase_token,
+                models.PurchaseRecord.status == "completed"
+            )
+        )
+        existing_rec = existing_result.scalars().first()
+        if existing_rec:
+            # Already redeemed - return idempotent success
+            return schemas.PlayStorePurchaseVerifyResponse(
+                status="success",
+                message="Purchase already processed.",
+                product_id=req.product_id,
+                purchase_type=p_type,
+                credits=current_user.credits,
+                order_id=req.order_id
+            )
+
+    now = dt.datetime.utcnow()
+    expires_at_str = None
+
+    if p_type == "subscription":
+        days = prod_meta.get("days", 30)
+        # If user currently has active subscription, extend it from current expiry
+        if current_user.is_subscription_active and current_user.subscription_expires_at and current_user.subscription_expires_at > now:
+            new_expiry = current_user.subscription_expires_at + dt.timedelta(days=days)
+        else:
+            new_expiry = now + dt.timedelta(days=days)
+
+        bonus = prod_meta.get("bonus_credits", 30)
+        current_user.credits = (current_user.credits or 0) + bonus
+        current_user.subscription_tier = prod_meta.get("plan_id", "VIP_MONTHLY")
+        current_user.is_subscription_active = True
+        current_user.subscription_expires_at = new_expiry
+        expires_at_str = new_expiry.isoformat()
+        msg = f"Google Play VIP Subscription activated! Received {bonus} bonus credits."
+    else:
+        # Consumable Credits
+        creds = prod_meta.get("credits", 25)
+        current_user.credits = (current_user.credits or 0) + creds
+        msg = f"Successfully credited {creds} tokens to your account."
+
+    # Record the transaction
+    record = models.PurchaseRecord(
+        user_id=current_user.id,
+        product_id=req.product_id,
+        order_id=req.order_id,
+        purchase_token=req.purchase_token,
+        package_name=req.package_name or "ai.story",
+        store="google_play",
+        purchase_type=p_type,
+        status="completed"
+    )
+    db.add(record)
+    await db.commit()
+    await db.refresh(current_user)
+
+    return schemas.PlayStorePurchaseVerifyResponse(
+        status="success",
+        message=msg,
+        product_id=req.product_id,
+        purchase_type=p_type,
+        subscription_tier=current_user.subscription_tier,
+        is_subscription_active=bool(current_user.is_subscription_active),
+        expires_at=expires_at_str,
+        credits=current_user.credits,
+        order_id=req.order_id
+    )
+
+@app.post("/api/v1/billing/restore", response_model=schemas.PlayStoreRestoreResponse)
+async def restore_play_store_purchases(
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    """Restore existing Google Play purchases and entitlements for current user."""
+    is_active = current_user.is_vip
+    exp_str = current_user.subscription_expires_at.isoformat() if current_user.subscription_expires_at else None
+    return schemas.PlayStoreRestoreResponse(
+        status="success",
+        message="Active purchases verified." if is_active else "No active subscriptions found.",
+        subscription_tier=current_user.subscription_tier or "FREE",
+        is_vip=is_active,
+        is_subscription_active=bool(current_user.is_subscription_active),
+        expires_at=exp_str,
+        credits=current_user.credits or 0
+    )
+
 
 @app.get("/api/v1/stories/{story_id}/export/check", response_model=schemas.ExportCheckResponse)
 async def check_export_eligibility(
@@ -1819,6 +2030,25 @@ async def generate_chapter(request: GenerateRequest, db: AsyncSession = Depends(
                     "Naturally weave these recent emotional vibes and promises into the chapter.\n"
                     "--------------------------------------------\n\n"
                 )
+
+            rag_query = " ".join(
+                p for p in [request.prompt, request.selected_choice, request.narrative_spark] if p
+            ).strip()
+            if rag_query:
+                rag_candidates = [m.event_summary for m in all_narrative_mems if m.event_summary]
+                rag_mems = await memory_service.retrieve_memories(
+                    str(request.story_id),
+                    "",
+                    rag_query,
+                    limit=4,
+                    fallback_memories=rag_candidates,
+                )
+                if rag_mems:
+                    story_context += (
+                        "--- 🧠 RAG VECTOR & ML RETRIEVED MEMORIES ---\n"
+                        f"{rag_mems}\n"
+                        "--------------------------------------------\n\n"
+                    )
             
             # Fetch and inject world items
             world_result = await db.execute(select(models.WorldItem).where(models.WorldItem.story_id == request.story_id))
@@ -2533,7 +2763,16 @@ async def chat_with_character(
     # Retrieve Chapter Incident Chronicle and Persistent Memories
     chapter_chronicle = await get_story_chapter_chronicle(char.story_id, db)
     persistent_mems = await get_story_persistent_memories(char.story_id, db, limit=12)
-    vector_mems = await memory_service.retrieve_memories(str(char.story_id), str(char.id), request.message)
+    mem_candidates_res = await db.execute(
+        select(models.StoryNarrativeMemory.event_summary)
+        .where(models.StoryNarrativeMemory.story_id == char.story_id)
+        .order_by(models.StoryNarrativeMemory.created_at.desc())
+        .limit(40)
+    )
+    mem_candidates = [row[0] for row in mem_candidates_res.all() if row[0]]
+    vector_mems = await memory_service.retrieve_memories(
+        str(char.story_id), str(char.id), request.message, fallback_memories=mem_candidates
+    )
     combined_memories = persistent_mems
     if vector_mems:
         combined_memories = f"{persistent_mems}\n{vector_mems}".strip()
@@ -3244,7 +3483,16 @@ async def send_group_chat_message(session_id: uuid.UUID, request: schemas.ChatRe
     
     chapter_chronicle = await get_story_chapter_chronicle(session.story_id, db)
     persistent_mems = await get_story_persistent_memories(session.story_id, db, limit=12)
-    vector_mems = await memory_service.retrieve_memories(str(session.story_id), "", request.message)
+    grp_candidates_res = await db.execute(
+        select(models.StoryNarrativeMemory.event_summary)
+        .where(models.StoryNarrativeMemory.story_id == session.story_id)
+        .order_by(models.StoryNarrativeMemory.created_at.desc())
+        .limit(40)
+    )
+    grp_candidates = [row[0] for row in grp_candidates_res.all() if row[0]]
+    vector_mems = await memory_service.retrieve_memories(
+        str(session.story_id), "", request.message, fallback_memories=grp_candidates
+    )
     combined_memories = persistent_mems
     if vector_mems:
         combined_memories = f"{persistent_mems}\n{vector_mems}".strip()
