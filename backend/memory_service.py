@@ -89,9 +89,7 @@ def rank_memories_tfidf(query: str, candidates: list[str], limit: int = 4) -> li
             scored.append((cosine, doc))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
-    if scored:
-        return [doc for _, doc in scored[:limit]]
-    return clean_candidates[:limit]
+    return [doc for score, doc in scored[:limit] if score > 0.15]
 
 
 def _get_qdrant_client() -> tuple[QdrantClient, bool]:
@@ -212,7 +210,7 @@ async def summarize_and_store(
     )
 
     try:
-        response = await llm_service.create_utility_completion(
+        response = await llm_service.create_sync_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=300,

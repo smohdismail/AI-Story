@@ -2030,25 +2030,6 @@ async def generate_chapter(request: GenerateRequest, db: AsyncSession = Depends(
                     "Naturally weave these recent emotional vibes and promises into the chapter.\n"
                     "--------------------------------------------\n\n"
                 )
-
-            rag_query = " ".join(
-                p for p in [request.prompt, request.selected_choice, request.narrative_spark] if p
-            ).strip()
-            if rag_query:
-                rag_candidates = [m.event_summary for m in all_narrative_mems if m.event_summary]
-                rag_mems = await memory_service.retrieve_memories(
-                    str(request.story_id),
-                    "",
-                    rag_query,
-                    limit=4,
-                    fallback_memories=rag_candidates,
-                )
-                if rag_mems:
-                    story_context += (
-                        "--- 🧠 RAG VECTOR & ML RETRIEVED MEMORIES ---\n"
-                        f"{rag_mems}\n"
-                        "--------------------------------------------\n\n"
-                    )
             
             # Fetch and inject world items
             world_result = await db.execute(select(models.WorldItem).where(models.WorldItem.story_id == request.story_id))
@@ -2763,16 +2744,7 @@ async def chat_with_character(
     # Retrieve Chapter Incident Chronicle and Persistent Memories
     chapter_chronicle = await get_story_chapter_chronicle(char.story_id, db)
     persistent_mems = await get_story_persistent_memories(char.story_id, db, limit=12)
-    mem_candidates_res = await db.execute(
-        select(models.StoryNarrativeMemory.event_summary)
-        .where(models.StoryNarrativeMemory.story_id == char.story_id)
-        .order_by(models.StoryNarrativeMemory.created_at.desc())
-        .limit(40)
-    )
-    mem_candidates = [row[0] for row in mem_candidates_res.all() if row[0]]
-    vector_mems = await memory_service.retrieve_memories(
-        str(char.story_id), str(char.id), request.message, fallback_memories=mem_candidates
-    )
+    vector_mems = await memory_service.retrieve_memories(str(char.story_id), str(char.id), request.message)
     combined_memories = persistent_mems
     if vector_mems:
         combined_memories = f"{persistent_mems}\n{vector_mems}".strip()
@@ -3483,16 +3455,7 @@ async def send_group_chat_message(session_id: uuid.UUID, request: schemas.ChatRe
     
     chapter_chronicle = await get_story_chapter_chronicle(session.story_id, db)
     persistent_mems = await get_story_persistent_memories(session.story_id, db, limit=12)
-    grp_candidates_res = await db.execute(
-        select(models.StoryNarrativeMemory.event_summary)
-        .where(models.StoryNarrativeMemory.story_id == session.story_id)
-        .order_by(models.StoryNarrativeMemory.created_at.desc())
-        .limit(40)
-    )
-    grp_candidates = [row[0] for row in grp_candidates_res.all() if row[0]]
-    vector_mems = await memory_service.retrieve_memories(
-        str(session.story_id), "", request.message, fallback_memories=grp_candidates
-    )
+    vector_mems = await memory_service.retrieve_memories(str(session.story_id), "", request.message)
     combined_memories = persistent_mems
     if vector_mems:
         combined_memories = f"{persistent_mems}\n{vector_mems}".strip()
