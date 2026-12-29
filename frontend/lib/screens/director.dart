@@ -35,6 +35,7 @@ class _DirectorScreenState extends State<DirectorScreen> {
   String? _selectedPovCharacter;
   String? _selectedNarrativeSpark;
   int _tensionLevel = 2;
+  Future<Map<String, dynamic>?>? _syncFuture;
 
   @override
   void initState() {
@@ -42,6 +43,8 @@ class _DirectorScreenState extends State<DirectorScreen> {
     if (widget.initialPrompt != null && widget.initialPrompt!.isNotEmpty) {
       _promptController.text = widget.initialPrompt!;
     }
+    // Hit database sync query immediately when opening Create Chapter screen
+    _syncFuture = ApiService.syncStoryContext(widget.storyId);
     _loadCharacters();
   }
 
@@ -71,6 +74,9 @@ class _DirectorScreenState extends State<DirectorScreen> {
         : _editorController.text;
 
     try {
+      if (_syncFuture != null) {
+        await _syncFuture;
+      }
       final prefs = await SharedPreferences.getInstance();
       final globalCustomRules = prefs.getString('global_custom_rules') ?? '';
       

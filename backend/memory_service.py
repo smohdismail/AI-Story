@@ -16,7 +16,8 @@ load_dotenv()
 QDRANT_URL = os.environ.get("QDRANT_URL")
 QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY")
 COLLECTION_NAME = os.getenv("QDRANT_COLLECTION", "ai_story_memories_v2")
-EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME") or "nvidia/nemotron-3.5-embed-1b:free"
+EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME") or "sentence-transformers/all-minilm-l6-v2"
+EMBEDDING_FALLBACK_MODELS = ["baai/bge-m3", "openai/text-embedding-3-small"]
 
 _qdrant_client: QdrantClient | None = None
 _qdrant_collection_ready = False
@@ -134,19 +135,24 @@ def _ensure_collection(client: QdrantClient, is_remote: bool, vector_size: int) 
 
 
 async def get_embedding(text: str) -> list[float] | None:
-    """Generate vector embeddings via OpenRouter's free embedding model."""
+    """Generate vector embeddings via OpenRouter with reliable fallback models."""
     clean = (text or "").strip()
     if not clean:
         return None
-    try:
-        response = await llm_service.llm_client.embeddings.create(
-            input=clean[:4000],
-            model=EMBEDDING_MODEL_NAME,
-        )
-        if response.data and response.data[0].embedding:
-            return response.data[0].embedding
-    except Exception as e:
-        print(f"Error getting embedding from '{EMBEDDING_MODEL_NAME}': {e}")
+    candidates = []
+    for m in [EMBEDDING_MODEL_NAME, *EMBEDDING_FALLBACK_MODELS]:
+        if m and m not in candidates:
+            candidates.append(m)
+    for model_id in candidates:
+        try:
+            response = await llm_service.llm_client.embeddings.create(
+                input=clean[:4000],
+                model=model_id,
+            )
+            if response.data and response.data[0].embedding:
+                return response.data[0].embedding
+        except Exception as e:
+            print(f"Error getting embedding from '{model_id}': {e}")
     return None
 
 

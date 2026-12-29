@@ -37,6 +37,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   final TextEditingController _msgController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   bool _showScrollToBottom = false;
+  Future<Map<String, dynamic>?>? _syncFuture;
 
   final List<String> _quickSparks = [
     'Who caught your eye tonight? 😏',
@@ -58,6 +59,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
   Future<void> _loadChat() async {
     try {
+      // Hit database sync query immediately when opening Group Chat screen
+      _syncFuture = ApiService.syncStoryContext(widget.storyId);
       final msgs = await ApiService.getGroupChatMessages(widget.sessionId);
       if (mounted) {
         setState(() {
@@ -364,6 +367,9 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     _scrollToBottom();
 
     try {
+      if (_syncFuture != null) {
+        await _syncFuture;
+      }
       final ambientService = AmbientSoundService();
       final realityService = RealWorldSyncService.instance;
       final msgs = await ApiService.sendGroupChatMessage(

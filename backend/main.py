@@ -196,6 +196,196 @@ async def get_story_persistent_memories(story_id: uuid.UUID, db: AsyncSession, l
         lines.append(f"• {prefix}{who}: {m.event_summary} ({m.emotional_impact or 'Moment'})")
     return "\n".join(lines)
 
+
+async def get_live_recent_1on1_chats(
+    story_id: uuid.UUID,
+    db: AsyncSession,
+    user_id: uuid.UUID | None = None,
+    exclude_character_id: uuid.UUID | None = None,
+    limit: int = 12,
+) -> str:
+    """Query live recent 1-on-1 CharacterChat rows across this story directly from DB."""
+    try:
+        conds = [models.Character.story_id == story_id]
+        if user_id:
+            conds.append(or_(models.CharacterChat.user_id == user_id, models.CharacterChat.user_id.is_(None)))
+        if exclude_character_id:
+            conds.append(models.CharacterChat.character_id != exclude_character_id)
+
+        res = await db.execute(
+            select(models.CharacterChat, models.Character.name)
+            .join(models.Character, models.CharacterChat.character_id == models.Character.id)
+            .where(and_(*conds))
+            .order_by(models.CharacterChat.created_at.desc())
+            .limit(limit)
+        )
+        rows = list(reversed(res.all()))
+        if not rows:
+            return ""
+        lines = []
+        for chat, char_name in rows:
+            speaker = char_name if chat.is_ai else "User"
+            msg = (chat.message or "").strip()
+            if msg:
+                lines.append(f"• [1-on-1 with {char_name}] {speaker}: {msg}")
+        return "\n".join(lines)
+    except Exception as e:
+        print(f"Error fetching live 1-on-1 chats: {e}")
+        return ""
+
+
+async def get_live_recent_group_banter(
+    story_id: uuid.UUID,
+    db: AsyncSession,
+    limit: int = 12,
+) -> str:
+    """Query live recent GroupChatMessage rows across all sessions of this story directly from DB."""
+    try:
+        res = await db.execute(
+            select(models.GroupChatMessage)
+            .join(models.GroupChatSession, models.GroupChatMessage.session_id == models.GroupChatSession.id)
+            .where(models.GroupChatSession.story_id == story_id)
+            .order_by(models.GroupChatMessage.created_at.desc())
+            .limit(limit)
+        )
+        rows = list(reversed(res.scalars().all()))
+        if not rows:
+            return ""
+        lines = []
+        for m in rows:
+            msg = (m.message or "").strip()
+            if msg:
+                lines.append(f"• [Group Lounge] {m.speaker_name or 'User'}: {msg}")
+        return "\n".join(lines)
+    except Exception as e:
+        print(f"Error fetching live group banter: {e}")
+        return ""
+
+
+async def flush_story_sync_state(
+    story_id: uuid.UUID,
+    db: AsyncSession,
+    user_id: uuid.UUID | None = None,
+) -> dict:
+    """Synchronously reconcile chapters, 1-on-1 chats, and group chats into StoryNarrativeMemory on screen entry."""
+    story = await db.get(models.Story, story_id)
+    if not story:
+        return {"synced": False, "detail": "Story not found"}
+
+    # 1. Ensure latest chapter has a summary & chapter memory
+    chap_res = await db.execute(
+        select(models.Chapter)
+        .where(models.Chapter.story_id == story_id)
+        .order_by(models.Chapter.chapter_number.asc())
+    )
+    chapters = list(chap_res.scalars().all())
+    for ch in chapters:
+        if ch.content and not (ch.summary or "").strip():
+            try:
+                incident_data = await llm_service.summarize_chapter_incident(
+                    ch.chapter_number, ch.title or f"Chapter {ch.chapter_number}", ch.content
+                )
+                summary = incident_data.get("summary")
+                if summary:
+                    ch.summary = summary
+                    existing = await db.execute(
+                        select(models.StoryNarrativeMemory).where(
+                            models.StoryNarrativeMemory.story_id == story_id,
+                            models.StoryNarrativeMemory.source == "chapter",
+                            models.StoryNarrativeMemory.character_name == f"Chapter {ch.chapter_number}",
+                        )
+                    )
+                    if not existing.scalars().first():
+                        db.add(
+                            models.StoryNarrativeMemory(
+                                story_id=story_id,
+                                source="chapter",
+                                character_name=f"Chapter {ch.chapter_number}",
+                                event_summary=f"Chapter {ch.chapter_number} ('{ch.title}'): {summary}",
+                                emotional_impact=incident_data.get("emotional_milestone", "Chapter Canon"),
+                            )
+                        )
+            except Exception as e:
+                print(f"Sync flush chapter error: {e}")
+
+    # 2. Summarize any unsummarized 1-on-1 chat turns (>= 2 messages instead of waiting for 6)
+    chars_res = await db.execute(select(models.Character).where(models.Character.story_id == story_id))
+    characters = list(chars_res.scalars().all())
+    for c in characters:
+        chat_conds = [
+            models.CharacterChat.character_id == c.id,
+            models.CharacterChat.is_summarized == 0,
+        ]
+        if user_id:
+            chat_conds.append(or_(models.CharacterChat.user_id == user_id, models.CharacterChat.user_id.is_(None)))
+        unsumm_res = await db.execute(
+            select(models.CharacterChat)
+            .where(and_(*chat_conds))
+            .order_by(models.CharacterChat.created_at.asc())
+        )
+        unsumm = list(unsumm_res.scalars().all())
+        if len(unsumm) >= 2:
+            chat_text = "\n".join([f"{c.name if m.is_ai else 'User'}: {m.message}" for m in unsumm])
+            summary = await memory_service.summarize_and_store(str(story_id), str(c.id), chat_text, "1-on-1")
+            for m in unsumm:
+                m.is_summarized = 1
+            if summary:
+                db.add(
+                    models.StoryNarrativeMemory(
+                        story_id=story_id,
+                        character_id=c.id,
+                        source="character_chat",
+                        character_name=c.name,
+                        event_summary=summary,
+                        emotional_impact="Conversation milestone",
+                    )
+                )
+
+    # 3. Summarize any unsummarized Group Chat turns (>= 2 messages)
+    sess_res = await db.execute(
+        select(models.GroupChatSession).where(models.GroupChatSession.story_id == story_id)
+    )
+    for sess in sess_res.scalars().all():
+        g_res = await db.execute(
+            select(models.GroupChatMessage)
+            .where(models.GroupChatMessage.session_id == sess.id, models.GroupChatMessage.is_summarized == 0)
+            .order_by(models.GroupChatMessage.created_at.asc())
+        )
+        g_unsumm = list(g_res.scalars().all())
+        if len(g_unsumm) >= 2:
+            g_text = "\n".join([f"{m.speaker_name}: {m.message}" for m in g_unsumm])
+            g_summary = await memory_service.summarize_and_store(str(story_id), "", g_text, "group chat")
+            for m in g_unsumm:
+                m.is_summarized = 1
+            if g_summary:
+                db.add(
+                    models.StoryNarrativeMemory(
+                        story_id=story_id,
+                        source="group_chat",
+                        character_name="Tavern",
+                        event_summary=g_summary,
+                        emotional_impact="Group dynamic",
+                    )
+                )
+
+    await db.commit()
+
+    mem_count_res = await db.execute(
+        select(models.StoryNarrativeMemory.id).where(models.StoryNarrativeMemory.story_id == story_id)
+    )
+    live_1on1 = await get_live_recent_1on1_chats(story_id, db, user_id=user_id, limit=10)
+    live_group = await get_live_recent_group_banter(story_id, db, limit=10)
+
+    return {
+        "synced": True,
+        "story_id": str(story_id),
+        "chapters_count": len(chapters),
+        "latest_chapter_number": chapters[-1].chapter_number if chapters else 0,
+        "memories_count": len(mem_count_res.all()),
+        "has_live_1on1": bool(live_1on1),
+        "has_live_group": bool(live_group),
+    }
+
 async def bg_process_chapter_memory(story_id: uuid.UUID, chapter_id: uuid.UUID):
     async for db in get_db():
         chap = await db.get(models.Chapter, chapter_id)
@@ -1834,7 +2024,11 @@ class GenerateRequest(BaseModel):
     real_world_context: str | None = None
 
 @app.post("/api/v1/generate/chapter")
-async def generate_chapter(request: GenerateRequest, db: AsyncSession = Depends(get_db)):
+async def generate_chapter(
+    request: GenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[models.User] = Depends(auth.get_current_user_optional),
+):
     story_context = ""
     
     if request.selected_choice:
@@ -2029,6 +2223,28 @@ async def generate_chapter(request: GenerateRequest, db: AsyncSession = Depends(
                 story_context += (
                     "Naturally weave these recent emotional vibes and promises into the chapter.\n"
                     "--------------------------------------------\n\n"
+                )
+
+            # 3. Direct live DB sync of latest raw 1-on-1 & Group Chat turns (never wait for background summarization)
+            req_user_id = current_user.id if current_user else None
+            live_1on1_logs = await get_live_recent_1on1_chats(request.story_id, db, user_id=req_user_id, limit=14)
+            if live_1on1_logs:
+                story_context += (
+                    "--- 💬 LIVE 1-ON-1 PRIVATE CHAT LOGS (JUST HAPPENED — MUST STAY SYNCED) ---\n"
+                    "These recent private 1-on-1 messages occurred directly between the user and the characters. "
+                    "Characters remember these exact words, promises, and moods:\n"
+                    f"{live_1on1_logs}\n"
+                    "---------------------------------------------------------------------------\n\n"
+                )
+
+            live_group_logs = await get_live_recent_group_banter(request.story_id, db, limit=14)
+            if live_group_logs:
+                story_context += (
+                    "--- 🍻 LIVE GROUP CHAT / TAVERN LOUNGE LOGS (JUST HAPPENED — MUST STAY SYNCED) ---\n"
+                    "These recent group conversations just took place among the characters. "
+                    "Maintain full continuity with this group banter and tension:\n"
+                    f"{live_group_logs}\n"
+                    "---------------------------------------------------------------------------------\n\n"
                 )
             
             # Fetch and inject world items
@@ -2775,25 +2991,15 @@ async def chat_with_character(
     score = user_prog.intimacy_score if user_prog else (char.intimacy_score or 0)
     tier_prompt = get_intimacy_tier_prompt(score)
 
-    # Fetch recent group banter for cross-chat sync
-    group_banter = ""
-    try:
-        group_sess_res = await db.execute(
-            select(models.GroupChatSession).where(models.GroupChatSession.story_id == char.story_id)
+    # Fetch live group banter and other-character 1-on-1 awareness across the entire story
+    group_banter = await get_live_recent_group_banter(char.story_id, db, limit=10)
+    other_private_sync = await get_live_recent_1on1_chats(
+        char.story_id, db, user_id=user_id, exclude_character_id=character_id, limit=6
+    )
+    if other_private_sync:
+        combined_memories = (
+            f"{combined_memories}\n\nRECENT EVENTS IN OTHER CHARACTER CHATS:\n{other_private_sync}".strip()
         )
-        group_sess = group_sess_res.scalars().first()
-        if group_sess:
-            grp_msgs_res = await db.execute(
-                select(models.GroupChatMessage)
-                .where(models.GroupChatMessage.session_id == group_sess.id)
-                .order_by(models.GroupChatMessage.created_at.desc())
-                .limit(6)
-            )
-            recent_grp_msgs = list(reversed(grp_msgs_res.scalars().all()))
-            if recent_grp_msgs:
-                group_banter = "\n".join([f"{m.speaker_name}: {m.message}" for m in recent_grp_msgs])
-    except Exception as e:
-        print(f"Error fetching group banter: {e}")
 
     ai_reply = await llm_service.chat_with_character(
         character_info=char_info,
@@ -2944,9 +3150,12 @@ async def continue_character_chat(
     chapter_chronicle = await get_story_chapter_chronicle(char.story_id, db)
     persistent_mems = await get_story_persistent_memories(char.story_id, db, limit=12)
     vector_mems = await memory_service.retrieve_memories(str(char.story_id), str(char.id), "Continue the conversation naturally.")
+    group_banter = await get_live_recent_group_banter(char.story_id, db, limit=8)
     combined_memories = persistent_mems
     if vector_mems:
         combined_memories = f"{persistent_mems}\n{vector_mems}".strip()
+    if group_banter:
+        combined_memories = f"{combined_memories}\n\nRECENT GROUP CHAT BANTER:\n{group_banter}".strip()
     
     persona_info = await get_effective_persona_info(char.story, db)
 
@@ -3095,6 +3304,7 @@ async def regenerate_character_chat(
         chapter_chronicle = await get_story_chapter_chronicle(char.story_id, db)
         persistent_mems = await get_story_persistent_memories(char.story_id, db, limit=12)
         vector_mems = await memory_service.retrieve_memories(str(char.story_id), str(char.id), last_user_msg.message)
+        group_banter = await get_live_recent_group_banter(char.story_id, db, limit=10)
         combined_memories = persistent_mems
         if vector_mems:
             combined_memories = f"{persistent_mems}\n{vector_mems}".strip()
@@ -3120,7 +3330,8 @@ async def regenerate_character_chat(
             persona_info=persona_info,
             intimacy_tier_prompt=tier_prompt,
             chat_history=hist_turns,
-            chapter_chronicle=chapter_chronicle
+            chapter_chronicle=chapter_chronicle,
+            recent_group_banter=group_banter
         )
         
         ai_reply = extract_and_apply_intimacy(ai_reply, user_prog if user_prog else char)
@@ -3461,21 +3672,8 @@ async def send_group_chat_message(session_id: uuid.UUID, request: schemas.ChatRe
         combined_memories = f"{persistent_mems}\n{vector_mems}".strip()
     persona_info = await get_effective_persona_info(story, db)
 
-    # 4. Fetch recent 1-on-1 private conversations for unified universe awareness
-    recent_1on1_str = ""
-    try:
-        recent_1on1_res = await db.execute(
-            select(models.CharacterChat, models.Character.name)
-            .join(models.Character, models.CharacterChat.character_id == models.Character.id)
-            .where(models.Character.story_id == session.story_id)
-            .order_by(models.CharacterChat.created_at.desc())
-            .limit(6)
-        )
-        recent_1on1_rows = list(reversed(recent_1on1_res.all()))
-        if recent_1on1_rows:
-            recent_1on1_str = "\n".join([f"{'User' if not chat.is_ai else char_name}: {chat.message}" for chat, char_name in recent_1on1_rows])
-    except Exception as e:
-        print(f"Error fetching 1-on-1 chats for group chat: {e}")
+    # 4. Fetch live recent 1-on-1 private conversations for unified universe awareness
+    recent_1on1_str = await get_live_recent_1on1_chats(session.story_id, db, limit=10)
 
     # Generate AI response
     ai_reply = await llm_service.group_chat_with_characters(
@@ -3583,10 +3781,24 @@ async def continue_group_chat(session_id: uuid.UUID, background_tasks: Backgroun
     hist.reverse()
     chat_history_str = "\n".join([f"{m.speaker_name}: {m.message}" for m in hist])
     
-    relevant_memories = await memory_service.retrieve_memories(str(session.story_id), "", "Continue the conversation naturally.")
+    chapter_chronicle = await get_story_chapter_chronicle(session.story_id, db)
+    persistent_mems = await get_story_persistent_memories(session.story_id, db, limit=12)
+    vector_mems = await memory_service.retrieve_memories(str(session.story_id), "", "Continue the conversation naturally.")
+    relevant_memories = persistent_mems
+    if vector_mems:
+        relevant_memories = f"{persistent_mems}\n{vector_mems}".strip()
     persona_info = await get_effective_persona_info(story, db)
-    
-    ai_reply = await llm_service.group_chat_with_characters(story.story_summary, char_info_str, chat_history_str, relevant_memories, persona_info)
+    recent_1on1_str = await get_live_recent_1on1_chats(session.story_id, db, limit=10)
+
+    ai_reply = await llm_service.group_chat_with_characters(
+        story.story_summary or "",
+        char_info_str,
+        chat_history_str,
+        relevant_memories,
+        persona_info,
+        chapter_chronicle=chapter_chronicle,
+        recent_private_chats=recent_1on1_str,
+    )
     
     pattern = re.compile(r'^([A-Za-z0-9 _\'-]+):\s*(.*)', re.DOTALL)
     blocks = re.split(r'\n(?=[A-Za-z0-9 _\'-]+:)', ai_reply.strip())
@@ -6419,6 +6631,34 @@ async def list_room_inspections(character_id: uuid.UUID, db: AsyncSession = Depe
 # OMNISCIENT CONTINUITY & SYNCHRONIZED CHAPTER PROMPTS
 # ==============================================================================
 
+@app.post("/api/v1/stories/{story_id}/sync-context")
+async def sync_story_context_endpoint(
+    story_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[models.User] = Depends(auth.get_current_user_optional),
+):
+    """Hit DB directly before opening Create Chapter or Group Chat to flush and verify 3-way sync."""
+    uid = current_user.id if current_user else None
+    result = await flush_story_sync_state(story_id, db, user_id=uid)
+    if not result.get("synced"):
+        raise HTTPException(status_code=404, detail=result.get("detail", "Story not found"))
+    return result
+
+
+@app.post("/api/v1/characters/{character_id}/sync-context")
+async def sync_character_context_endpoint(
+    character_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[models.User] = Depends(auth.get_current_user_optional),
+):
+    """Hit DB directly before opening 1-on-1 Chat to flush and verify 3-way sync."""
+    char = await db.get(models.Character, character_id)
+    if not char or not char.story_id:
+        raise HTTPException(status_code=404, detail="Character or story not found")
+    uid = current_user.id if current_user else None
+    return await flush_story_sync_state(char.story_id, db, user_id=uid)
+
+
 @app.get("/api/v1/stories/{story_id}/synced_chapter_prompts", response_model=schemas.SyncedChapterPromptsResponse)
 async def get_synced_chapter_prompts(story_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     story = await db.get(models.Story, story_id)
@@ -6482,7 +6722,7 @@ async def get_synced_chapter_prompts(story_id: uuid.UUID, db: AsyncSession = Dep
         if g_msgs:
             t_turns = []
             for gm in g_msgs:
-                t_turns.append(f"{gm.character_name or 'User'}: {gm.message[:100]}")
+                t_turns.append(f"{gm.speaker_name or 'User'}: {gm.message[:100]}")
             tavern_summary_str = "--- Tavern Lounge Banter ---\n" + "\n".join(t_turns)
 
     # 4. Generate 5 Synced Prompts with LLM

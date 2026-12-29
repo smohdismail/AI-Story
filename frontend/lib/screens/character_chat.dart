@@ -82,6 +82,7 @@ class _CharacterChatScreenState extends State<CharacterChatScreen> with WidgetsB
   final TextEditingController _msgController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   bool _showScrollToBottom = false;
+  Future<Map<String, dynamic>?>? _syncFuture;
   
   // Phase 3 State
   int _intimacyScore = 0;
@@ -240,6 +241,8 @@ class _CharacterChatScreenState extends State<CharacterChatScreen> with WidgetsB
 
   Future<void> _loadChat() async {
     try {
+      // Hit database sync query immediately when opening 1-on-1 Chat screen
+      _syncFuture = ApiService.syncCharacterContext(widget.characterId);
       final msgs = await ApiService.getCharacterChat(widget.characterId);
       final charInfo = await ApiService.getCharacter(widget.characterId);
       final serverBg = charInfo['background_base64']?.toString();
@@ -292,6 +295,9 @@ class _CharacterChatScreenState extends State<CharacterChatScreen> with WidgetsB
     _scrollToBottom();
 
     try {
+      if (_syncFuture != null) {
+        await _syncFuture;
+      }
       final ambientService = AmbientSoundService();
       final realityService = RealWorldSyncService.instance;
       final msgs = await ApiService.chatWithCharacter(

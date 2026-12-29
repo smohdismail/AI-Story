@@ -781,6 +781,32 @@ class ApiService {
     return jsonDecode(response.body);
   }
 
+  static Future<Map<String, dynamic>?> syncStoryContext(String storyId) async {
+    try {
+      final headers = await _getHeaders();
+      final response = await http
+          .post(Uri.parse('$baseUrl/stories/$storyId/sync-context'), headers: headers)
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<Map<String, dynamic>?> syncCharacterContext(String characterId) async {
+    try {
+      final headers = await _getHeaders();
+      final response = await http
+          .post(Uri.parse('$baseUrl/characters/$characterId/sync-context'), headers: headers)
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body);
+      }
+    } catch (_) {}
+    return null;
+  }
+
   static Future<Map<String, dynamic>> getActiveGroupChat(String storyId) async {
     final headers = await _getHeaders();
     final response = await http.get(
