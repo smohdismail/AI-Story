@@ -104,6 +104,22 @@ def upload_avatar_to_supabase(base64_string: str) -> str:
         print(f"Error uploading image to storage: {e}")
         return base64_string
 
+def _extract_plain_chapter_text(text: str) -> str:
+    """Normalize chapter content (plain text or Quill Delta JSON) into clean text."""
+    if not text:
+        return ""
+    stripped = text.strip()
+    if stripped.startswith("[{") and stripped.endswith("}]"):
+        try:
+            delta = json.loads(stripped)
+            if isinstance(delta, list) and len(delta) > 0 and "insert" in delta[0]:
+                plain = "".join(op["insert"] for op in delta if isinstance(op.get("insert"), str))
+                return plain.strip()
+        except Exception:
+            pass
+    return stripped
+
+
 async def get_story_chapter_chronicle(story_id: uuid.UUID, db: AsyncSession) -> str:
     chap_res = await db.execute(
         select(models.Chapter)
@@ -117,31 +133,35 @@ async def get_story_chapter_chronicle(story_id: uuid.UUID, db: AsyncSession) -> 
     total_chapters = len(chapters)
     for i, ch in enumerate(chapters):
         is_latest = (i == total_chapters - 1)
+        clean_content = _extract_plain_chapter_text(ch.content or "")
         if is_latest:
-            # High-priority focus on the latest chapter: captures the full climax, intimate scenes, and confessions
+            # Include opening, middle, and ending climax so no mid-chapter scene is lost
             excerpt = ""
-            if ch.content:
-                clean_content = ch.content.strip()
-                if len(clean_content) <= 1400:
+            if clean_content:
+                if len(clean_content) <= 5500:
                     excerpt = clean_content
                 else:
-                    # Capture opening hook and the extensive climax/ending where intimate moments occur
-                    excerpt = f"Opening: {clean_content[:250]}...\nEnding Climax & Intimate Scenes: ...{clean_content[-1100:]}"
-            
-            summary_str = f"Summary: {ch.summary}\n" if ch.summary else ""
+                    mid = len(clean_content) // 2
+                    excerpt = (
+                        f"Opening:\n{clean_content[:1500]}\n\n"
+                        f"Middle Scene:\n...{clean_content[mid - 1000:mid + 1000]}...\n\n"
+                        f"Ending Climax & Intimate Scenes:\n...{clean_content[-2200:]}"
+                    )
+
+            summary_str = f"Chapter Summary: {ch.summary}\n" if (ch.summary or "").strip() else ""
             lines.append(
-                f"\n★★★ LATEST NOVEL CHAPTER (Chapter {ch.chapter_number}: '{ch.title}') — ACTIVE STORY REALITY ★★★\n"
+                f"\n★★★ LATEST NOVEL CHAPTER (Chapter {ch.chapter_number}: '{ch.title}') — MOST RECENT STORY REALITY ★★★\n"
                 f"{summary_str}"
-                f"Key Scenes & Climax Excerpt:\n{excerpt}\n"
-                f"[CRITICAL CONTINUITY MANDATE]: This is the most recent canon chapter you and the user experienced together! "
-                f"You remember every touch, confession, kiss, or intimate moment from this chapter vividly. "
-                f"React naturally, emotionally, and passionately to what happened here!\n"
+                f"Full Scene Excerpt (Start, Middle & Climax):\n{excerpt}\n"
+                f"[CRITICAL CONTINUITY MANDATE]: This chapter JUST HAPPENED (more recent than earlier chat messages in history)! "
+                f"You and every character vividly remember EVERY scene, location, dialogue, touch, confession, kiss, or conflict from this chapter. "
+                f"React naturally, emotionally, and accurately to what happened here—never act like you forgot this chapter!\n"
             )
         else:
             s = ch.summary
             if not s or not s.strip():
-                if ch.content:
-                    s = ch.content[:180].replace('\n', ' ').strip() + "... " + ch.content[-150:].replace('\n', ' ').strip()
+                if clean_content:
+                    s = clean_content[:240].replace('\n', ' ').strip() + "... " + clean_content[-220:].replace('\n', ' ').strip()
                 else:
                     s = "Past chapter."
             lines.append(f"• Chapter {ch.chapter_number} ('{ch.title}'): {s}")
@@ -262,6 +282,65 @@ async def get_live_recent_group_banter(
         return ""
 
 
+async def process_chapter_memory_sync(
+    story_id: uuid.UUID,
+    chap: models.Chapter,
+    db: AsyncSession,
+    force_refresh: bool = False,
+) -> bool:
+    """Summarize a chapter, record/update its StoryNarrativeMemory, update story_summary, and index in RAG."""
+    plain_content = _extract_plain_chapter_text(chap.content or "")
+    if not plain_content:
+        return False
+
+    chap_label = f"Chapter {chap.chapter_number}"
+    existing_res = await db.execute(
+        select(models.StoryNarrativeMemory).where(
+            models.StoryNarrativeMemory.story_id == story_id,
+            models.StoryNarrativeMemory.source == "chapter",
+            models.StoryNarrativeMemory.character_name == chap_label,
+        )
+    )
+    existing_mem = existing_res.scalars().first()
+    if not force_refresh and existing_mem and (chap.summary or "").strip():
+        return False
+
+    incident_data = await llm_service.summarize_chapter_incident(
+        chap.chapter_number, chap.title or chap_label, plain_content
+    )
+    summary = (incident_data.get("summary") or "").strip()
+    milestone = incident_data.get("emotional_milestone", "Chapter Canon")
+    if summary:
+        chap.summary = summary
+        if existing_mem:
+            existing_mem.event_summary = f"{chap_label} ('{chap.title}'): {summary}"
+            existing_mem.emotional_impact = milestone
+        else:
+            db.add(
+                models.StoryNarrativeMemory(
+                    story_id=story_id,
+                    source="chapter",
+                    character_name=chap_label,
+                    event_summary=f"{chap_label} ('{chap.title}'): {summary}",
+                    emotional_impact=milestone,
+                )
+            )
+
+    story = await db.get(models.Story, story_id)
+    if story:
+        story.story_summary = await llm_service.update_master_summary(story.story_summary or "", plain_content)
+
+    await db.commit()
+    if summary:
+        await memory_service.store_memory_text(
+            str(story_id),
+            "",
+            f"{chap_label} ('{chap.title}'): {summary}",
+            "chapter",
+        )
+    return True
+
+
 async def flush_story_sync_state(
     story_id: uuid.UUID,
     db: AsyncSession,
@@ -272,7 +351,7 @@ async def flush_story_sync_state(
     if not story:
         return {"synced": False, "detail": "Story not found"}
 
-    # 1. Ensure latest chapter has a summary & chapter memory
+    # 1. Ensure every chapter has a real Chapter-source StoryNarrativeMemory & AI summary
     chap_res = await db.execute(
         select(models.Chapter)
         .where(models.Chapter.story_id == story_id)
@@ -280,31 +359,9 @@ async def flush_story_sync_state(
     )
     chapters = list(chap_res.scalars().all())
     for ch in chapters:
-        if ch.content and not (ch.summary or "").strip():
+        if ch.content:
             try:
-                incident_data = await llm_service.summarize_chapter_incident(
-                    ch.chapter_number, ch.title or f"Chapter {ch.chapter_number}", ch.content
-                )
-                summary = incident_data.get("summary")
-                if summary:
-                    ch.summary = summary
-                    existing = await db.execute(
-                        select(models.StoryNarrativeMemory).where(
-                            models.StoryNarrativeMemory.story_id == story_id,
-                            models.StoryNarrativeMemory.source == "chapter",
-                            models.StoryNarrativeMemory.character_name == f"Chapter {ch.chapter_number}",
-                        )
-                    )
-                    if not existing.scalars().first():
-                        db.add(
-                            models.StoryNarrativeMemory(
-                                story_id=story_id,
-                                source="chapter",
-                                character_name=f"Chapter {ch.chapter_number}",
-                                event_summary=f"Chapter {ch.chapter_number} ('{ch.title}'): {summary}",
-                                emotional_impact=incident_data.get("emotional_milestone", "Chapter Canon"),
-                            )
-                        )
+                await process_chapter_memory_sync(story_id, ch, db, force_refresh=False)
             except Exception as e:
                 print(f"Sync flush chapter error: {e}")
 
@@ -392,43 +449,7 @@ async def bg_process_chapter_memory(story_id: uuid.UUID, chapter_id: uuid.UUID):
         if not chap or not chap.content:
             break
         try:
-            incident_data = await llm_service.summarize_chapter_incident(
-                chap.chapter_number, chap.title or f"Chapter {chap.chapter_number}", chap.content
-            )
-            summary = incident_data.get("summary")
-            if summary:
-                chap.summary = summary
-
-            existing = await db.execute(
-                select(models.StoryNarrativeMemory).where(
-                    models.StoryNarrativeMemory.story_id == story_id,
-                    models.StoryNarrativeMemory.source == "chapter",
-                    models.StoryNarrativeMemory.character_name == f"Chapter {chap.chapter_number}"
-                )
-            )
-            if not existing.scalars().first() and summary:
-                mem = models.StoryNarrativeMemory(
-                    story_id=story_id,
-                    source="chapter",
-                    character_name=f"Chapter {chap.chapter_number}",
-                    event_summary=f"Chapter {chap.chapter_number} ('{chap.title}'): {summary}",
-                    emotional_impact=incident_data.get("emotional_milestone", "Chapter Canon")
-                )
-                db.add(mem)
-
-            story = await db.get(models.Story, story_id)
-            if story:
-                new_master = await llm_service.update_master_summary(story.story_summary or "", chap.content)
-                story.story_summary = new_master
-
-            await db.commit()
-            if summary:
-                await memory_service.store_memory_text(
-                    str(story_id),
-                    "",
-                    f"Chapter {chap.chapter_number} ('{chap.title}'): {summary}",
-                    "chapter",
-                )
+            await process_chapter_memory_sync(story_id, chap, db, force_refresh=True)
         except Exception as e:
             print(f"Error in bg_process_chapter_memory: {e}")
         break
@@ -1944,7 +1965,12 @@ async def create_chapter(
     await db.commit()
     await db.refresh(db_chapter)
     if db_chapter.content:
-        background_tasks.add_task(bg_process_chapter_memory, story_id, db_chapter.id)
+        try:
+            await process_chapter_memory_sync(story_id, db_chapter, db, force_refresh=True)
+            await db.refresh(db_chapter)
+        except Exception as e:
+            print(f"Immediate chapter sync error, falling back to background task: {e}")
+            background_tasks.add_task(bg_process_chapter_memory, story_id, db_chapter.id)
     return db_chapter
 @app.delete("/api/v1/stories/{story_id}/chapters/{chapter_number}")
 async def delete_chapter(story_id: uuid.UUID, chapter_number: int, db: AsyncSession = Depends(get_db)):
@@ -1985,7 +2011,12 @@ async def update_chapter(story_id: uuid.UUID, chapter_number: int, chapter_updat
     await db.commit()
     await db.refresh(db_chapter)
     if chapter_update.content is not None and db_chapter.content:
-        background_tasks.add_task(bg_process_chapter_memory, story_id, db_chapter.id)
+        try:
+            await process_chapter_memory_sync(story_id, db_chapter, db, force_refresh=True)
+            await db.refresh(db_chapter)
+        except Exception as e:
+            print(f"Immediate chapter update sync error, falling back to background task: {e}")
+            background_tasks.add_task(bg_process_chapter_memory, story_id, db_chapter.id)
     return db_chapter
 
 @app.post("/api/v1/stories/{story_id}/chapters/{chapter_id}/choices")

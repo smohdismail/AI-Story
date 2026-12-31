@@ -130,7 +130,7 @@ class _DirectorScreenState extends State<DirectorScreen> {
           'chapter_number': widget.currentChapterCount + 1,
           'title': 'Chapter ${widget.currentChapterCount + 1}',
           'content': _editorController.text,
-          'summary': prompt, // We can store the prompt used as the summary for now
+          'summary': '', // Leave empty so backend generates a real summary of chapter events
           'status': 'published'
         });
         

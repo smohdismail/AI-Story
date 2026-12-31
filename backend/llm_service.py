@@ -2561,23 +2561,34 @@ Return ONLY valid JSON (no markdown fences):
 
 
 async def summarize_chapter_incident(chapter_number: int, chapter_title: str, chapter_content: str) -> dict:
-    """Extracts a 2-3 sentence incident summary + key relationship developments from a chapter."""
-    prompt = f"""You are an expert story archivist. Analyze Chapter {chapter_number}: \"{chapter_title}\" and extract a concise incident summary for the long-term memory engine.
+    """Extracts a detailed incident summary covering beginning, middle, and climax of a chapter."""
+    clean_text = (chapter_content or "").strip()
+    if len(clean_text) <= 12000:
+        chapter_excerpt = clean_text
+    else:
+        mid = len(clean_text) // 2
+        chapter_excerpt = (
+            f"{clean_text[:4000]}\n\n[...MIDDLE SCENES...]\n\n"
+            f"{clean_text[mid - 2000:mid + 2000]}\n\n[...CLIMAX & ENDING...]\n\n"
+            f"{clean_text[-4000:]}"
+        )
 
-CHAPTER CONTENT EXCERPT:
-{chapter_content[:4000]}
+    prompt = f"""You are an expert story archivist. Analyze Chapter {chapter_number}: \"{chapter_title}\" and extract a comprehensive incident summary for the long-term memory engine so characters remember EVERY scene in chat.
+
+CHAPTER CONTENT:
+{chapter_excerpt}
 
 Return valid JSON with:
 {{
-  \"summary\": \"A 2-3 sentence factual summary of what specifically happened in this chapter (key incidents, encounters, revelations).\",
-  \"key_incidents\": [\"Specific event 1\", \"Specific event 2\"],
+  \"summary\": \"A detailed 4-6 sentence factual summary covering ALL key scenes from start, middle, and ending of this chapter (locations, actions, confessions, conflicts, physical moments, and outcomes).\",
+  \"key_incidents\": [\"Specific scene/event 1\", \"Specific scene/event 2\", \"Specific scene/event 3\"],
   \"emotional_milestone\": \"Brief note on relationship or emotional tension shift between characters.\"
 }}"""
     try:
         response = await create_sync_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
-            max_tokens=400,
+            max_tokens=550,
         )
         if not response.choices or not response.choices[0].message.content:
             raise ValueError("Empty LLM response")
